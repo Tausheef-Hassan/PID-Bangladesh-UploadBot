@@ -1,322 +1,268 @@
-# PID Image Processor & Uploader
+<div align="center">
 
-A Python automation bot that archives press-release photographs from the Bangladesh **Press Information Department** (PID) website (`pressinform.gov.bd`) to [Wikimedia Commons](https://commons.wikimedia.org/). It scrapes images, performs Bengali OCR, translates captions to English with Gemini AI, generates policy-compliant filenames, and uploads with full Wikitext metadata — all automatically.
+# 📸 PID Bangladesh UploadBot
 
----
+**Every press photo the Bangladesh government publishes, archived on Wikimedia Commons, automatically.**
 
-## Table of Contents
+The bot scrapes the [Press Information Department](https://pressinform.gov.bd/pages/daily-photos) every hour. It cuts each photo away from its printed Bengali caption, OCRs and translates the caption, writes a Commons-compliant filename, and uploads the result with bilingual metadata. It also saves every source page to the Wayback Machine.
 
-- [Architecture](#architecture)
-- [Cropping Algorithm](#cropping-algorithm)
-- [Project Structure](#project-structure)
-- [Technologies](#technologies)
-- [Prerequisites & Setup](#prerequisites--setup)
-- [Running the Bot](#running-the-bot)
-- [Deployment on Toolforge](#deployment-on-toolforge)
-- [Key Files](#key-files)
-- [Development Conventions](#development-conventions)
+![Python](https://img.shields.io/badge/python-3.x-3776AB?logo=python&logoColor=white)
+![Runs on Toolforge](https://img.shields.io/badge/runs%20on-Toolforge-990000?logo=wikimedia-commons&logoColor=white)
+![Uploads to Commons](https://img.shields.io/badge/uploads%20to-Wikimedia%20Commons-006699?logo=wikimedia-commons&logoColor=white)
+![Gemini](https://img.shields.io/badge/translation-Gemini-8E75B2?logo=googlegemini&logoColor=white)
+![Schedule](https://img.shields.io/badge/schedule-%40hourly-success)
+
+</div>
 
 ---
 
-## Architecture
+## ✨ What it does
 
-The bot operates as a sequential pipeline with concurrent per-image processing:
-
-```
-pressinform.gov.bd
-        │
-        ▼
- ┌─────────────┐
- │   Scraper   │  Crawls daily-photos pages; filters duplicates via MD5 checksums
- └──────┬──────┘  and URL history pulled from Wikimedia Commons.
-        │
-        ▼
- ┌──────────────────┐
- │  Image Processor │  Downloads images (Wayback Machine fallback for 404s).
- │                  │  Detects horizontal separator by vertical edge-column
- │                  │  scanning (see Cropping Algorithm below).
- │                  │  Crops photograph from Bengali caption.
- │                  │  Performs OCR on caption via Google Drive API.
- └──────┬───────────┘
-        │
-        ▼  (concurrent — up to 5 threads)
- ┌──────────────────┐
- │   Translator     │  Cleans OCR output with a TSV replacement table.
- │                  │  Translates Bengali → English via Gemini Vertex AI
- │                  │  (primary) or Google Cloud Translate (fallback).
- └──────┬───────────┘
-        │
-        ▼
- ┌──────────────────┐
- │ Filename/Title   │  Gemini AI Studio or Vertex AI generates a descriptive,
- │   Generator      │  policy-compliant Wikimedia Commons filename ≤240 bytes.
- └──────┬───────────┘
-        │
-        ▼
- ┌──────────────────┐
- │    Uploader      │  Uploads image with {{Information}}, {{PD-BDGov-PID}},
- │                  │  and Bengali/English descriptions via pywikibot.
- │                  │  Batch-updates the PIDDateData ledger.
- └──────┬───────────┘
-        │
-        ▼
- ┌──────────────────┐
- │  Commons Logger  │  Appends a run summary to the bot's daily JSON log
- │                  │  page on Commons (one page per day).
- └──────────────────┘
-        │
-        ▼  (async background thread)
- ┌──────────────────┐
- │  Wayback Machine │  Fires source URLs at the Internet Archive Save Page
- │    Archiver      │  Now API without waiting for the capture; a persistent
- │                  │  JSON queue is confirmed on the next run.
- └──────────────────┘
-```
-
----
-
-## Cropping Algorithm
-
-PID source images are composite JPEGs — a **press photograph on top** and a **printed Bengali caption band on the bottom**, divided by a horizontal white (or off-white) separator strip.
+PID publishes each photo as one composite JPEG: the photograph on top and a printed Bengali caption underneath.
 
 ```
-┌──────────────────────────────────┐
-│                                  │  ← photograph (uploaded to Commons)
-│         Press photo              │
-│                                  │
-├──────────────────────────────────┤  ← white / off-white separator band
-│  Bengali caption text...         │  ← OCR'd then translated
-└──────────────────────────────────┘
+   pressinform.gov.bd                                  commons.wikimedia.org
+┌──────────────────────────┐                        ┌──────────────────────────┐
+│                          │      crop at the       │                          │
+│      press photograph    │  ───  separator   ───▶ │      press photograph    │
+│                          │                        │                          │
+├──────────────────────────┤                        └──────────────────────────┘
+│ প্রধান উপদেষ্টা আজ ...      │  ───  OCR → Gemini ──▶  {{bn|…}} {{en|The Chief Adviser today …}}
+└──────────────────────────┘                        "Chief Adviser … , 2026-12-15.jpg"
 ```
 
-Separator detection is a **vertical edge-column scan**, implemented in
-`src/image_processor.py` as `find_white_separator()`. It does not look for a
-white band; it looks for where the flat page colour below the photograph stops
-being flat.
+The bot turns that into a clean photo with structured, bilingual metadata. It needs no human in the loop and never uploads the same picture twice.
 
-### Pass 1 — Edge-column uniform runs
+## 🔄 The pipeline
 
-| Parameter | Value |
-|---|---|
-| Columns sampled | 8 — `x = 1..4` and `x = width-5..width-2` |
-| Colour tolerance | within **2 %** of 255 per channel, against the running mean |
-| Search floor | rows below **40 %** of image height |
-| Scan start | `height - 6` (skips bottom padding), walking **upwards** |
-
-Each of the eight columns walks bottom-up, accumulating pixels for as long as
-each new pixel stays within 2 % of the mean of the pixels already collected.
-Where a column breaks out of that run is its vote for where the caption band
-begins. Sampling only the extreme left and right edges avoids the caption text
-itself, which never reaches the margins.
-
-### Pass 2 — Cross-column agreement
-
-Every (left column, right column) pair is checked:
-
-- pairs whose run heights differ by more than **4 px** are discarded;
-- for the rest, the lower of the two boundary rows is scanned horizontally
-  between the two columns;
-- that row is accepted as a `valid_line` only if **≥ 98 %** of its pixels are
-  within 2 % of the row's own mean colour.
-
-`cutoff_row` is then `min(valid_lines)`, or — if no pair agreed — the highest
-uniform-run top found by any single column.
-
-> **Known limitation.** `min()` takes the **highest** candidate row, so a single
-> edge column whose uniform run leaks up into the photograph pulls the whole cut
-> with it. Failures are therefore always cuts that are too high, never too low.
-> Measured at roughly 0.3 % of images.
-
-### Pass 3 — Background-row fallback
-
-The fallback (`find_separator_fallback()`) runs when pass 2 produced nothing, or
-when `cutoff_row` lands in the suspicious **38 %–42 %** height band. Starting at
-75 % of image height, it scans downwards for consecutive rows that are ≥ 98 %
-page background — pure white `(255,255,255)` or `#faf9fb` `(250,249,251)`, each
-within the same 2 % tolerance.
-
-The run length required scales with image height:
-
-```python
-fallback_required_lines = round((4 / math.log(3100 / 670)) * math.log(height / 670) + 5)
+```mermaid
+flowchart TD
+    A([⏰ Toolforge cron · hourly]) --> B[Scrape PID daily-photos archive]
+    B -->|URL already in ledger| X1[skip]
+    B --> C{In local upload log?}
+    C -->|yes| L[Record URL in ledger, skip]
+    C -->|no| W[[Submit to Wayback Machine]]
+    W --> D[Download image<br/><sub>Wayback fallback on 404</sub>]
+    D --> E{MD5 already in ledger?}
+    E -->|yes| L
+    E -->|no| F[Find separator · crop photo / caption]
+    F --> G[OCR caption via Google Drive]
+    G --> H[Clean OCR · translate bn → en]
+    H --> I[Generate Commons filename]
+    I --> J{SHA-1 already on Commons?}
+    J -->|yes| L
+    J -->|no| K[⬆️ Upload with wikitext]
+    K --> M[(Batch-append PIDDateData ledger)]
+    M --> N[(Write daily run log)]
 ```
 
-When the fallback fires, side-whitespace cropping is enabled for that image.
+Up to **5 images are processed in parallel**. AI calls run concurrently, while uploads and ledger edits are serialised behind one lock so they never conflict.
 
-### Crop offset
-
-A small **log-scaled pixel offset** is subtracted from `cutoff_row` so the
-photograph is not clipped at its very bottom edge:
-
-```python
-offset = max(2, round(2 + 3 / math.log(3100 / 670) * math.log(height / 670)))
-```
-
-This runs from 2 px at 670 px tall up to ~5 px at 3100 px. The OCR section is
-trimmed from the top by **twice** the same offset, so the separator strip itself
-never reaches the OCR engine.
-
-### Side whitespace cropping
-
-`crop_side_whitespace()` removes left and right columns that are ≥ 98 % page
-background — the same two colours and 2 % tolerance the fallback uses. The crop
-boundary is then expanded back outward by the log-scaled formula above to avoid
-clipping content sitting right at the border.
-
-It is **not** applied to every image: `crop_image_sections()` only enables it
-when the pass-3 fallback was used.
-
----
-
-## Project Structure
-
-```
-pid/
-├── main.py                      # Pipeline orchestrator
-├── config.py                    # Constants, logging, IPv4 enforcement, retrying HTTP session
-├── credentials.py               # Credential loading (Gemini, GCloud, IA keys)
-├── requirements.txt
-│
-├── test_pipeline.py             # Offline self-checks: log page size, Wayback tail
-├── test_processor_cv.py         # Separator detection against sample images
-│
-├── src/
-│   ├── scraper.py               # Web scraping & duplicate detection
-│   ├── image_processor.py       # Download, separator detection, OCR
-│   ├── translator.py            # Bengali → English translation & filename generation
-│   ├── uploader.py              # Pywikibot upload & PIDDateData ledger update
-│   ├── commons_log.py           # Commons bot log page writer
-│   └── wayback.py               # Wayback Machine archiver & retry queue
-│
-├── output/                      # Local run artifacts
-├── toolforge/                   # Toolforge-specific deployment configs
-│
-├── user-config.py               # Pywikibot site config  ← not committed
-├── user-password.py             # Pywikibot bot password ← not committed
-├── gemini.key                   # Gemini AI Studio API key ← not committed
-├── ia.key                       # Internet Archive S3 keys ← not committed
-├── JSON.json                    # Google Cloud service account ← not committed
-├── drive_token.json             # Google Drive OAuth2 token ← not committed
-└── drive_oauth_client.json      # Google Drive OAuth2 client secrets ← not committed
-```
-
----
-
-## Technologies
-
-| Category | Library / Service | Role |
-|---|---|---|
-| **Language** | Python 3.x | — |
-| **AI — Primary** | Google Gemini AI Studio (`gemini-3.1-flash-lite`) | Translation & filename generation — **free tier, tried first** |
-| **AI — Secondary** | Google Gemini Vertex AI (`gemini-3.1-flash-lite`) | Paid fallback if AI Studio fails |
-| **Translation fallback** | Google Cloud Translate v2 | Final fallback if all Gemini clients fail |
-| **OCR** | Google Drive API | Uploads image as Google Doc; exports plain text |
-| **Image processing** | OpenCV, Pillow, NumPy | Separator detection, cropping, EXIF preservation |
-| **Web scraping** | BeautifulSoup4, Requests | Crawls PID archive pages |
-| **Wikimedia** | Pywikibot | Upload, page editing, module updates |
-| **Archiving** | Internet Archive Save Page Now API | Preserves source URLs permanently |
-| **Concurrency** | `threading`, `concurrent.futures` | Parallel per-image processing (5 workers) |
-
----
-
-## Prerequisites & Setup
-
-### 1. Python Environment
-
-Install dependencies from `requirements.txt`:
+## 🚀 Quick start
 
 ```bash
+git clone https://github.com/Tausheef-Hassan/PID-Bangladesh-UploadBot
+cd PID-Bangladesh-UploadBot
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 2. Credential Files
-
-All credential files must be placed in the **same directory as `main.py`** (for local development) or in `$TOOL_DATA_DIR` (for Toolforge).
-
-| File | Contents |
-|---|---|
-| `user-config.py` | Pywikibot site configuration |
-| `user-password.py` | Pywikibot bot password |
-| `gemini.key` | One line: `GEMINI_API_KEY=your_key_here` (AI Studio free tier) |
-| `JSON.json` | Google Cloud service account JSON key (for Vertex AI + Translate) |
-| `drive_token.json` | Persisted Google Drive OAuth2 token |
-| `drive_oauth_client.json` | Google Drive OAuth2 client secrets |
-| `ia.key` | Internet Archive S3-like keys for Save Page Now |
-
-> **Pywikibot config search order:** `$TOOL_DATA_DIR` → script directory → `~/pywikibot/` → `~/.pywikibot/` → current working directory.
-
-### 3. AI Client Setup
-
-The bot uses **two Gemini clients** tried in this order (cheapest first):
-1. **AI Studio** (`gemini.key`) — free tier, primary attempt.
-2. **Vertex AI** (`JSON.json` service account) — paid, used only if AI Studio fails.
-3. **Google Cloud Translate** — final fallback if Gemini output still contains Bengali.
-
-If AI Studio's primary model fails, AI Studio's fallback model is tried next before escalating to Vertex AI. The primary model is `gemini-3.1-flash-lite`; the fallback is `gemini-3.5-flash`. Both can be changed in `config.py`.
-
----
-
-## Running the Bot
-
-Run the main pipeline once:
+Next, put the [credential files](#-credentials) next to `main.py` and run:
 
 ```bash
 python main.py
 ```
 
-That is the only entry point. Scheduling is Toolforge's job: `toolforge/job.yaml`
-runs `run-bot` on an `@hourly` cron schedule.
+One run means one pass: scrape, process, upload, log, exit. The bot has no internal loop because scheduling is Toolforge's job.
 
-### Self-checks
+## 🔑 Credentials
 
-Both test files are plain `assert` scripts — no pytest, no fixtures, no network:
+Credentials are read from `$TOOL_DATA_DIR` on Toolforge and from the directory of `main.py` locally. All of them are git-ignored.
 
-```bash
-python test_pipeline.py       # Commons log page stays under the size limit;
-                              # the Wayback tail honours its wall-clock budget
-python test_processor_cv.py   # separator detection on sample images
+| File | Required | What it is |
+|---|:---:|---|
+| `user-config.py` | ✅ | Pywikibot site config for the bot account |
+| `user-password.py` | ✅ | Pywikibot bot password |
+| `gemini.key` | ✅ | One line: `GEMINI_API_KEY=…` (Gemini AI Studio, free tier) |
+| `JSON.json` | ✅ | Google Cloud service-account key, used for Vertex AI and Cloud Translate. Can be replaced by the env var `GOOGLE_APPLICATION_CREDENTIALS_JSON`, which holds the same JSON |
+| `drive_token.json` | ✅ | OAuth2 *authorized-user* token (with refresh token) for the Drive API, scope `drive.file`. Drive does the OCR. The bot refreshes this file itself when it expires |
+| `ia.key` | — | Internet Archive S3 keys, as `IA_ACCESS_KEY=…` and `IA_SECRET_KEY=…` lines ([get them here](https://archive.org/account/s3.php)). Without them, archiving falls back to unauthenticated Save Page Now |
+
+> **Note:** the token generator that `drive_token.json`'s error message mentions (`generate_token.py`) is not in this repo. Create the token once with any OAuth installed-app flow, using the `drive.file` scope.
+
+## 🧠 How the clever bits work
+
+<details>
+<summary><b>🛡️ Five layers of duplicate protection</b></summary>
+
+<br>
+
+Re-uploading is the worst failure mode for a Commons bot, so the bot checks for duplicates at every stage. The cheap checks run before any paid AI call.
+
+| # | When | Check | On match |
+|---|---|---|---|
+| 1 | Scraping | Source URL in the **PIDDateData ledger** (current and previous year) | Never queued |
+| 2 | Before download | Source URL in the **local upload log** (`upload_log.jsonl`) | URL written to the ledger, no OCR/AI |
+| 3 | After download | **MD5** of the raw bytes in the ledger | URL written to the ledger, no OCR/AI |
+| 4 | Before upload | **SHA-1** of the final file in the local log, then on Commons (`allimages?sha1=`) | Skipped, existing filename recorded |
+| 5 | Ledger write | URL already on this month's ledger page | Not appended again |
+
+The bot fails safe. If the ledger can't be read, the run **aborts** instead of treating every photo as new. If the Commons SHA-1 lookup fails, the upload is skipped.
+
+</details>
+
+<details>
+<summary><b>💸 Free first, paid only when needed: the translation chain</b></summary>
+
+<br>
+
+Translation and filename generation both go through the same four slots. Each slot retries transient errors (429, 5xx, timeouts) up to 5 times with exponential backoff, then hands over to the next slot.
+
+1. **AI Studio** · `gemini-3.1-flash-lite` (free)
+2. **Vertex AI** · `gemini-3.1-flash-lite` (paid)
+3. **AI Studio** · `gemini-3.5-flash` (free)
+4. **Vertex AI** · `gemini-3.5-flash` (paid)
+
+**Google Cloud Translate** is not a fallback for failed Gemini calls. It is a cleanup pass that only runs when Gemini's answer still contains Bengali script.
+
+Before translation, OCR text goes through `translation_replacements.tsv`. Each line is a find/replace pair separated by `|||`, and lines starting with `#` are comments. On Toolforge the tool's replacements webservice edits the copy in `$TOOL_DATA_DIR`, and that copy takes precedence over the one next to `main.py`.
+
+Generated filenames are checked in three ways:
+- they must be ≤ 240 bytes, or the model is asked again;
+- a date in the filename that is more than 7 days off the scraped date is replaced with the scraped date;
+- the original extension is kept.
+
+</details>
+
+<details>
+<summary><b>✂️ Finding the line between photo and caption</b></summary>
+
+<br>
+
+`find_white_separator()` in `src/image_processor.py` does not look for a white band. It looks for **where the flat page colour below the photo stops being flat**.
+
+**Pass 1: edge columns.** Eight columns are sampled: `x = 1…4` and `x = w-5…w-2`. Each one walks up from `h - 6` and keeps going while each pixel stays within 2% of the running mean. It stops early if it reaches the 40% height floor. Using only the outer edges avoids the caption text, which never reaches the margins.
+
+**Pass 2: agreement.** For every left/right pair whose run heights differ by ≤ 4 px, the lower boundary row is scanned across. The row counts if ≥ 98% of its pixels are within 2% of the row's own mean. The cut is the highest agreed row. If no pair agrees, the highest single-column boundary is used.
+
+**Pass 3: fallback.** If the cut lands in the 38–42% height band, the columns ran all the way up to the floor without finding an edge. In that case the bot scans down from 75% height for a run of rows that are ≥ 98% page background (`#ffffff` or `#faf9fb`). The required run length scales with image height:
+
+```python
+required = round((4 / math.log(3100 / 670)) * math.log(height / 670) + 5)   # 5 px @ 670 → 9 px @ 3100
 ```
 
----
+The fallback also trims white side margins from the image.
 
-## Deployment on Toolforge
+**Offset.** A log-scaled offset (2 px at 670 px tall, about 5 px at 3100 px) is subtracted from the cut so the photo's bottom edge survives. The caption crop starts twice that offset lower, so the separator strip never reaches the OCR.
 
-The bot is designed for [Wikimedia Toolforge](https://wikitech.wikimedia.org/wiki/Toolforge) (Kubernetes-based):
+If no separator is found at all, the bot uploads the full image and OCRs its bottom 40%.
 
-- **`Procfile`** defines the `run-bot` process type that `job.yaml` invokes.
-- **`$TOOL_DATA_DIR`** is automatically set by the Build Service; credential files are read from there.
-- **IPv4 enforcement** is applied at startup (via `config.py`) to avoid Kubernetes IPv6 issues.
-- **`toolforge/job.yaml`** registers the hourly background job; there is no web service.
+> **Known limitation:** the highest candidate row wins, so one edge column that leaks up into the photo pulls the whole cut up with it. Failures are therefore always cuts that are too high, never too low. The maintainers measured this at about 0.3% of images.
 
----
+</details>
 
-## Key Files
+<details>
+<summary><b>🏛️ Wayback archiving that never blocks the run</b></summary>
 
-| File | Purpose |
+<br>
+
+Each image URL and detail-page URL is submitted to Save Page Now on a background worker. The submission is **fire-and-forget**, because waiting for a capture can cost 90 s per URL and would keep the hourly job alive.
+
+Submitted URLs are stored in `wayback_pending.json`. The next run checks them first, with one cheap availability lookup each, inside a 600-second wall-clock budget. Anything left over stays queued for the following run.
+
+</details>
+
+## 📚 What lands on Commons
+
+Every upload gets this page:
+
+```wikitext
+=={{int:filedesc}}==
+{{Information
+ |description = {{bn|1=<OCR'd Bengali caption>}}{{en|1=<translation>{{Auto-translated PID English description}}}}
+ |date = {{Date-PID|2026-12-15 10:30:00}}
+ |source = {{Source-PID | url=<original image URL>}}
+ |author = {{Institution:Press Information Department}}
+}}
+=={{int:license-header}}==
+{{PD-BDGov-PID}}
+[[Category: Uploaded with pypan]]
+```
+
+The bot also maintains these pages in its user space:
+
+| Page | Purpose |
 |---|---|
-| `main.py` | Top-level pipeline orchestrator; wires all modules together |
-| `config.py` | Central constants, logging, `http_session()` retry policy, IPv4 patch |
-| `credentials.py` | Loads all credentials from files/env at runtime |
-| `src/scraper.py` | Scrapes PID site; compares MD5 checksums against Commons |
-| `src/image_processor.py` | Downloads, crops, and OCRs images |
-| `src/translator.py` | Translation pipeline and Gemini filename generation |
-| `src/uploader.py` | Pywikibot upload, SHA-1 duplicate check and PIDDateData ledger batch update |
-| `src/commons_log.py` | Writes run summary to the bot's **daily** JSON log page on Commons |
-| `test_pipeline.py` | Offline self-checks for the two silent-failure modes (log size, Wayback tail) |
-| `src/wayback.py` | Async Wayback archiving; submits without polling, confirms from the queue next run |
-| `translation_replacements.tsv` | Manual OCR correction rules applied before translation; read from `$TOOL_DATA_DIR` (edited by the tool's replacements webservice), else next to `main.py` |
-| `wayback_pending.json` | Persistent queue for failed Wayback Machine submissions |
+| `User:PID-Bangladesh-UploadBot/PIDDateData/YYYY-MM.json` | **Upload ledger**: url, date, MD5, id and filename for every photo. One page per month keeps each page under the 2 MiB page limit. The legacy `YYYY.json` pages are still read but no longer written. |
+| `User:PID-Bangladesh-UploadBot/Log/YYYY-MM-DD.json` | **Run log**: per-image status for every run that had work. One page per day. |
 
----
+At the start of every run, it also creates any missing category pages for the current day, month and year (for example `Category:PID-BD images from December 2026`).
 
-## Development Conventions
+## ☁️ Deploying on Toolforge
 
-- **Resilience:** HTTP calls go through `config.http_session()` — a `requests.Session` carrying a `urllib3` `Retry` (exponential backoff with jitter, `429`/`5xx` retried, transport errors retried). Only idempotent methods are retried, so a Save Page Now `POST` is never resubmitted behind the bot's back. Google API calls use the client library's own `num_retries=config.API_RETRIES`.
-- **Duplicate prevention:** Source URLs and MD5 checksums of raw image bytes are compared against the upload ledger *before* any AI processing, saving API quota. Just before uploading, the SHA-1 of the final file is looked up on Commons, so a byte-identical copy is never uploaded under a new name even if the ledger is out of date. If the ledger cannot be read, the run aborts rather than treating every image as new.
-- **Upload ledger:** Every upload is recorded in `User:PID-Bangladesh-UploadBot/PIDDateData/YYYY-MM.json`, one page per month so no page approaches the 2 MiB `$wgMaxArticleSize`. The older yearly pages (`PIDDateData/YYYY.json`) are still read but no longer written.
-- **Concurrency model:** Up to 5 worker threads process images in parallel. Uploads and PIDDateData ledger edits are serialised with a dedicated lock to avoid edit conflicts.
-- **Batch module updates:** Successful upload metadata is queued and written to the PIDDateData ledger in a single batch edit at the end of each run, minimising API round-trips.
-- **IPv4 enforcement:** `urllib3`'s `allowed_gai_family` is monkey-patched at import time to force IPv4 and avoid Kubernetes/Toolforge IPv6 connectivity issues.
-- **Bounded log pages:** The Commons log is one JSON page per day. Every run rewrites the whole page, so a month of hourly runs on a single page would cross `$wgMaxArticleSize` and every subsequent save would fail silently. `wikitext_description` is stripped before logging for the same reason — it is the heaviest key and is rebuilt at upload time anyway.
-- **Bounded Wayback tail:** Archive submissions are fire-and-forget (`confirm=False`); polling SPN2 costs up to 90 s per URL and the pool thread is non-daemon, which kept the hourly job alive long after its work was done. Unconfirmed URLs sit in `wayback_pending.json` and the next run's confirmation pass clears them under a `RETRY_BUDGET` wall-clock cap (600 s).
-- **Toolforge ready:** The bot is a plain one-shot script; Toolforge's job scheduler owns the hourly cadence, so the process has no internal loop to supervise.
+The bot runs on [Wikimedia Toolforge](https://wikitech.wikimedia.org/wiki/Help:Toolforge) as an hourly job built with the Build Service:
+
+```bash
+ssh login.toolforge.org
+become pid-bangladesh-uploadbot
+
+toolforge build start https://github.com/Tausheef-Hassan/PID-Bangladesh-UploadBot
+toolforge jobs load toolforge/job.yaml     # registers "pid-bot": run-bot, @hourly, 2Gi
+toolforge jobs restart pid-bot             # trigger a run now
+toolforge jobs list                        # check status
+```
+
+- Put the credential files in the tool's home directory (`$TOOL_DATA_DIR`). The job mounts it with `mount: all`.
+- Instead of `JSON.json`, you can store the service-account key with the Envvars service: `toolforge envvars create GOOGLE_APPLICATION_CREDENTIALS_JSON < JSON.json`.
+- The bot forces IPv4 at import time to avoid IPv6 trouble on Toolforge's Kubernetes cluster.
+
+> ⚠️ **Never run `toolforge webservice buildservice start` on this image.** The webservice runs the first Procfile entry, which is the bot. Kubernetes would keep restarting it, producing an extra run every few minutes on top of the hourly job.
+
+## 🧪 Tests
+
+Both test files are plain `assert` scripts, with no pytest.
+
+```bash
+python test_pipeline.py              # 16 offline checks: ledger, logs, dedup, Wayback budget
+python test_processor_cv.py --demo   # offline: separator detection on a synthetic image
+```
+
+`test_processor_cv.py` **without** `--demo` hits the live PID archive. It runs the real separator detection on actual photos, writes annotated debug crops and a detection-rate report to `test_output/`, and accepts `--pages N`, `--page-start P` and `--out DIR`.
+
+## 🗂️ Project layout
+
+```
+├── main.py                  # orchestrator: wires the stages together, 5 worker threads
+├── config.py                # constants, model names, prompts, retrying HTTP session, IPv4 patch
+├── credentials.py           # loads the credential files above
+├── src/
+│   ├── scraper.py           # PID archive scraper + ledger reader
+│   ├── image_processor.py   # download, separator detection, crop, Drive OCR
+│   ├── translator.py        # replacements, Gemini/Translate chain, filename generation
+│   ├── uploader.py          # pywikibot login, SHA-1 check, upload, ledger writes, categories
+│   ├── upload_log.py        # local append-only SHA-1 registry
+│   ├── commons_log.py       # daily JSON run log on Commons
+│   └── wayback.py           # Save Page Now, pending queue, 404 snapshot recovery
+├── toolforge/job.yaml       # hourly job definition
+├── Procfile                 # run-bot: python main.py
+├── test_pipeline.py
+└── test_processor_cv.py
+```
+
+Files the bot creates while running (all git-ignored):
+
+| File | Location | Purpose |
+|---|---|---|
+| `upload_log.jsonl` + `upload_log_YYYY.jsonl` | creds dir | Append-only record of every upload attempt, keyed by SHA-1 |
+| `wayback_pending.json` | creds dir | Archive submissions awaiting confirmation |
+| `wayback.log` | `$TOOL_DATA_DIR`, else the current directory | Every Wayback success and failure, with timestamps |
+
+## ⚙️ Tuning
+
+Most settings live in `config.py`:
+
+- **Models:** `PRIMARY_MODEL`, `FALLBACK_MODEL`, `VERTEX_LOCATION`
+- **Prompts:** `TRANSLATION_PROMPT`, `TITLE_PROMPT`
+- **Retries:** `MAX_RETRIES`, `HTTP_RETRIES`, `API_RETRIES`
+
+Stopping rules live in `src/scraper.py`. The scraper stops after 3 consecutive pages that are fully uploaded already, or when it reaches a fixed December 2024 image that marks the start of the backfill.
