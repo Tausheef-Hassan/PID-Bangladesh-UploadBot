@@ -796,6 +796,11 @@ def stage_edit(args, settled=None, failed=None, stop=None):
         return
     if args.live:
         os.environ.setdefault('PYWIKIBOT_DIR', DATA_DIR)
+        # Pywikibot edits slower for each process listed here, and killed copies
+        # stay listed for hours. Live processes add themselves again.
+        ctrl = os.path.join(os.environ['PYWIKIBOT_DIR'], 'throttle.ctrl')
+        if 'pywikibot' not in sys.modules and os.path.exists(ctrl):
+            os.remove(ctrl)
         import pywikibot
         from pywikibot import config as pwb
         pwb.put_throttle, pwb.maxlag = 1.0, 0
