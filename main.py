@@ -18,6 +18,7 @@ import concurrent.futures
 import os
 import sys
 import threading
+from urllib.parse import quote
 
 from google import genai
 from google.cloud import translate_v2 as translate
@@ -306,7 +307,8 @@ def main():
                 row["pid_date_data_info"] = f"JSON Tabular: {image_url} | {date_str} | {img_checksum}"
 
                 # Field 2 holds the photo's page on PID's site; the template displays nothing for it.
-                page_field = f' | 2={detail_url}' if detail_url else ''
+                # Percent-encoded, because saving rewrites some Bangla letters and breaks the link.
+                page_field = f" | 2={quote(detail_url, safe=':/%')}" if detail_url else ''
                 description = f'''=={{{{int:filedesc}}}}==
 {{{{Information
  |description = {{{{bn|1={bengali_text_raw.strip().lstrip('﻿').strip()}}}}}{{{{en|1={translation.strip()}{{{{Auto-translated PID English description}}}}}}}}

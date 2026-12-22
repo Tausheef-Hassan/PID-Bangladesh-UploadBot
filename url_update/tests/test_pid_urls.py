@@ -43,6 +43,22 @@ class Source(unittest.TestCase):
         once, ch = P.update_source('{{Source-PID | url=%s}}' % NEW, CH)
         self.assertEqual(once, WANT); self.assertEqual(P.update_source(once, CH), (WANT, []))
 
+    def test_bangla_page_address_survives_saving(self):
+        import unicodedata
+        from urllib.parse import unquote
+        page = 'https://pressinform.gov.bd/pages/daily-photos/\u09ea-\u09ab\u09c7\u09ac\u09cd\u09b0\u09c1\u09df\u09be\u09b0\u09bf-x'
+        saved = unicodedata.normalize('NFC', page)
+        self.assertNotEqual(saved, page)
+        ch = {P.norm(NEW): (NEW, page)}
+        for before in ('{{Source-PID | url=%s}}' % NEW, '{{Source-PID | url=%s | 2=%s}}' % (NEW, saved)):
+            t, done = P.update_source(before, ch)
+            self.assertEqual((len(done), unicodedata.normalize('NFC', t)), (1, t))
+            self.assertEqual(unquote(P.source_params(P.SOURCE.search(t)[1])[1]), page)
+            self.assertEqual(P.update_source(t, ch), (t, []))
+        for pasted in (page, saved, P.wiki_url(page)):
+            line = '* [[:File:A.jpg]] | old: %s | page: %s' % (OLD, pasted)
+            self.assertEqual(P.parse_volunteer_page(line, {page: NEW}), ({P.norm(OLD): (NEW, page)}, []))
+
     def test_unknown_or_empty_untouched(self):
         for t in ('{{Source-PID | url=http://other/x.jpg}}', '{{Source-PID|}}', 'none'):
             self.assertEqual(P.update_source(t, CH), (t, []))

@@ -41,7 +41,7 @@ import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import numpy as np
 import requests
@@ -134,6 +134,17 @@ def norm(url):
     """Same photo, same key: ignores http/https, the old portal host and %20."""
     url = re.sub(r'^https?://', '', url.strip())
     return unquote(url.replace('pressinform.portal.gov.bd/sites', 'pressinform.gov.bd/sites'))
+
+
+def wiki_url(url):
+    """`url` in a form Commons stores unchanged. Saving rewrites some Bangla
+    letters (য়, ড়, ঢ়) to another encoding, and PID's site then answers 404."""
+    return url if unicodedata.normalize('NFC', url) == url else quote(url, safe=':/%')
+
+
+def page_key(url):
+    """The same photo page however its address was copied."""
+    return unicodedata.normalize('NFC', unquote(url)).replace('http://', 'https://')
 
 
 def get(s, url, tries=5, **kw):
@@ -233,12 +244,12 @@ def update_source(text, chart):
     def sub(m):
         url, page = source_params(m[1])
         new = chart.get(norm(url)) if url else None
-        if not new or (norm(url) == norm(new[0]) and page == new[1]):
+        if not new or (norm(url) == norm(new[0]) and unquote(page) == new[1]):
             return m[0]
         # An image URL that is already current keeps its exact spelling.
         img = url if norm(url) == norm(new[0]) else new[0]
-        done.append((url, img, new[1]))
-        return '{{Source-PID | url=%s | 2=%s}}' % (img, new[1])
+        done.append((url, img, wiki_url(new[1])))
+        return '{{Source-PID | url=%s | 2=%s}}' % (img, wiki_url(new[1]))
     return SOURCE.sub(sub, text), done
 
 
@@ -576,11 +587,13 @@ def parse_volunteer_page(text, pages):
     Only pages that are in PID's own listing are accepted; others are returned
     as problems. `pages` is {page URL: image URL}."""
     good, bad = {}, []
+    known = {page_key(p): p for p in pages}
     for title, old, page in TODO_LINE.findall(text):
         if not page:
             continue
-        page = page.strip('[]').replace('http://', 'https://')
-        if page in pages:
+        page = page.strip('[]')
+        if page_key(page) in known:
+            page = known[page_key(page)]
             good[norm(old)] = (pages[page], page)
         else:
             bad.append((title, page))
