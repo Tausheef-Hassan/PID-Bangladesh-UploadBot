@@ -35,6 +35,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 import unicodedata
 from collections import defaultdict
@@ -680,14 +681,31 @@ def load_chart():
     return chart
 
 
-def stage_edit(args):
+def settled_after(matches):
+    """While matching is still going: the old-site time after which every
+    possible match has been seen (photos are matched newest first, and a file is
+    compared with photos up to 36 hours away)."""
+    dates = [m['date'] for m in matches if m.get('date')]
+    return (datetime.fromisoformat(min(dates)) - SHIFT + timedelta(hours=37)).isoformat() if dates else '9999'
+
+
+def stage_edit(args, settled=None, failed=None):
+    """`settled`: leave files on old URLs published before this for later.
+    `failed`: page ids that already failed in this run; the next run retries them."""
+    failed = set() if failed is None else failed
     chart = load_chart()
     name = 'url_edits.jsonl' if args.live else 'url_edits_dry.jsonl'
     if not args.live and os.path.exists(path(name)):
         os.remove(path(name))
     done = {r['pageid'] for r in read_jsonl(name) if r['status'] != 'error'}
-    todo = [f for f in read_jsonl('url_commons.jsonl') if f['pageid'] not in done and norm(f['url']) in chart]
+    todo = [f for f in read_jsonl('url_commons.jsonl')
+            if f['pageid'] not in done and f['pageid'] not in failed and norm(f['url']) in chart
+            and not (settled and is_old(f['url']) and (f['date'] or '') < settled)]
+    if args.limit:
+        todo = todo[:args.limit]
     log(f'edit ({"LIVE" if args.live else "report only"}): {len(todo)} files')
+    if not todo:
+        return
     if args.live:
         os.environ.setdefault('PYWIKIBOT_DIR', DATA_DIR)
         import pywikibot
@@ -695,7 +713,7 @@ def stage_edit(args):
         pwb.put_throttle, pwb.maxlag = 1.0, 0
         site = pywikibot.Site('commons', 'commons')
         site.login()
-    counts = defaultdict(int)
+    counts, in_a_row = defaultdict(int), 0
     for k in range(0, len(todo), 50):
         ids = [f['pageid'] for f in todo[k:k + 50]]
         if args.live:
@@ -721,16 +739,47 @@ def stage_edit(args):
                         rec['status'] = 'edited'
                     except Exception as e:             # noqa: BLE001 - logged, retried next run
                         rec.update(status='error', error=repr(e)[:300])
+                        failed.add(i)
                     append_jsonl(name, [rec])
                     beat()
                     counts[rec['status']] += 1
+                    in_a_row = in_a_row + 1 if rec['status'] == 'error' else 0
+                    if in_a_row >= 20:
+                        raise RuntimeError('20 edits failed in a row, last: ' + rec['error'])
                     continue
             recs.append(rec)
         append_jsonl(name, recs)
         for r in recs:
             counts[r['status']] += 1
         beat()
+        if args.live and (k // 50) % 10 == 9:
+            log(f'edit {k + len(ids)}/{len(todo)}: {dict(counts)}')
     log('edit:', dict(counts))
+
+
+def match_and_edit(args):
+    """Live run: save matched files while the matching goes on."""
+    over, failed, trouble = threading.Event(), set(), []
+
+    def editor():
+        while not over.is_set():
+            try:
+                stage_chart(args)
+                stage_edit(args, settled=settled_after(read_jsonl('url_matches.jsonl')), failed=failed)
+            except Exception as e:                     # noqa: BLE001 - matching goes on; reported below
+                log('editing stopped for now:', repr(e)[:300])
+                trouble.append(e)
+                if len(trouble) >= 3:
+                    return
+                over.wait(600)
+            over.wait(120)
+    t = threading.Thread(target=editor)
+    t.start()
+    try:
+        stage_match(args)
+    finally:
+        over.set()
+        t.join()
 
 
 # ── stage: archive ────────────────────────────────────────────────────────────
@@ -781,6 +830,7 @@ def main():
     ap.add_argument('--rows', nargs='*', type=lambda s: tuple(map(int, s.split(':'))), help='trial: listing rows a:b')
     ap.add_argument('--pageids', help='trial: JSON list of Commons page ids')
     ap.add_argument('--volunteer', help='read the to-do list from this file, not from Commons')
+    ap.add_argument('--limit', type=int, help='edit at most this many files')
     ap.add_argument('--cpu', type=int, default=2)
     ap.add_argument('--bot-dir', default=os.path.dirname(HERE))
     ap.add_argument('--archive-pause', type=float, default=15)
@@ -796,7 +846,10 @@ def main():
         return
     try:
         for name in (STAGES if args.stage == 'run' else [args.stage]):
-            STAGES[name](args)
+            if name == 'match' and args.stage == 'run' and args.live:
+                match_and_edit(args)
+            else:
+                STAGES[name](args)
         if args.stage == 'run' and not args.live:
             open(reported, 'w').close()
     finally:

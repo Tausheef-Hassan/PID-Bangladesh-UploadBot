@@ -115,6 +115,30 @@ class Chart(unittest.TestCase):
         self.assertEqual(self.build(good, [])[0]['how'], 'volunteer')
 
 
+class Settled(unittest.TestCase):
+    def test_waits_until_every_possible_photo_was_seen(self):
+        s = P.settled_after([{'date': '2023-09-10T06:00:00'}, {'date': None}, {'date': '2023-09-08T06:00:00'}])
+        self.assertEqual(s, '2023-09-09T13:00:00')
+        self.assertEqual(P.settled_after([]), '9999')
+
+
+class LiveRun(unittest.TestCase):
+    def test_edits_during_matching_and_survives_trouble(self):
+        import argparse, time
+        from unittest import mock
+        calls = []
+
+        def edit(args, settled=None, failed=None):
+            calls.append(settled)
+        with mock.patch.multiple(P, stage_chart=lambda a: None, stage_edit=edit, stage_match=lambda a: time.sleep(.3),
+                                 read_jsonl=lambda n: []):
+            P.match_and_edit(argparse.Namespace(live=True))
+        self.assertEqual(calls, ['9999'])
+        with mock.patch.multiple(P, stage_chart=mock.Mock(side_effect=RuntimeError('x')), stage_edit=edit,
+                                 stage_match=lambda a: time.sleep(.2)):
+            P.match_and_edit(argparse.Namespace(live=True))
+
+
 class State(unittest.TestCase):
     def test_torn_line_is_skipped_and_next_write_is_clean(self):
         open(P.path('t.jsonl'), 'w').write('{"a":1}\n{"a":')
