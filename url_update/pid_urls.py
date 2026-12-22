@@ -589,6 +589,21 @@ def exact_at(pixels, exif, fmt, sha, w, h, x, y, slack=4):
     return False
 
 
+class PhotoCache:
+    """The last few PID photos, decoded. Older ones are dropped to stay under
+    `limit` bytes; nothing is written to disk."""
+
+    def __init__(self, limit=200_000_000, fetch=lambda u: decode(get(pid, u).content)):
+        self.limit, self.fetch, self.held = limit, fetch, {}
+
+    def get(self, url):
+        photo = self.held.pop(url, None) or self.fetch(url)
+        self.held[url] = photo                         # most recently used last
+        while len(self.held) > 1 and sum(p[0].nbytes for p in self.held.values()) > self.limit:
+            self.held.pop(next(iter(self.held)))
+        return photo
+
+
 def stage_fallback(args):
     """Old-URL files with no exact match: look for them inside the PID photos of
     the same day that matched nothing. A cut that reproduces the file's SHA-1 is
@@ -604,7 +619,7 @@ def stage_fallback(args):
     if args.rows and times:                            # a trial only covers part of the listing
         todo = [f for f in todo if times[0] <= datetime.fromisoformat(f['date']) <= times[-1]]
     log(f'fallback: {len(todo)} files without an exact match, {len(free)} PID photos still free')
-    cache = {}
+    cache = PhotoCache()
     for n, f in enumerate(todo, 1):
         when, day = datetime.fromisoformat(f['date']), timedelta(hours=36)
         near = free[bisect.bisect_left(times, when - day):bisect.bisect_right(times, when + day)]
@@ -616,11 +631,7 @@ def stage_fallback(args):
             thumb, _, _ = decode(get(session, r['query']['pages'][0]['imageinfo'][0]['thumburl']).content)
             best = (0.0, None)
             for m in near[:25]:
-                if m['img'] not in cache:
-                    if len(cache) > 60:
-                        cache.pop(next(iter(cache)))
-                    cache[m['img']] = decode(get(pid, m['img']).content)
-                pixels, exif, fmt = cache[m['img']]
+                pixels, exif, fmt = cache.get(m['img'])
                 score, x, y = locate(pixels, thumb, w)
                 if score > best[0]:
                     best = (score, m, x, y, any(exact_at(pixels, exif, fmt, s, vw, vh, x, y)
@@ -635,7 +646,9 @@ def stage_fallback(args):
         append_jsonl('url_fallback.jsonl', [rec])
         beat()
         if n % 50 == 0 or n == len(todo):
-            log(f'fallback {n}/{len(todo)}')
+            log(f'fallback {n}/{len(todo)}, {memory_mb()} MB')
+        if memory_mb() > MAX_MB:
+            raise Restart
 
 
 # ── stage: chart ──────────────────────────────────────────────────────────────

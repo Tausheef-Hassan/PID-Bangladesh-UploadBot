@@ -111,6 +111,20 @@ class Match(unittest.TestCase):
         b, _, _ = P.decode(photo(seed=5)); self.assertLess(P.locate(b, th, 560)[0], .9)
 
 
+class Photos(unittest.TestCase):
+    def test_old_photos_are_dropped(self):
+        got = []
+
+        def fetch(u):
+            got.append(u)
+            return np.zeros((100, 100, 3), 'uint8'), None, 'JPEG'
+        c = P.PhotoCache(limit=70_000, fetch=fetch)
+        for u in 'abacd':
+            c.get(u)
+        self.assertEqual((got, list(c.held)), (list('abcd'), ['c', 'd']))
+        self.assertEqual(len(P.PhotoCache(limit=1, fetch=fetch).get('big')), 3)     # one photo always fits
+
+
 class Chart(unittest.TestCase):
     def build(self, vol={}, matches=None):
         f = [dict(pageid=1, title='File:A.jpg', url=OLD, date='2023-09-04T19:53:00'),
