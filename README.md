@@ -181,7 +181,7 @@ Every upload gets this page:
 {{Information
  |description = {{bn|1=<OCR'd Bengali caption>}}{{en|1=<translation>{{Auto-translated PID English description}}}}
  |date = {{Date-PID|2026-12-15 10:30:00}}
- |source = {{Source-PID | url=<original image URL>}}
+ |source = {{Source-PID | url=<original image URL> | 2=<photo page URL>}}
  |author = {{Institution:Press Information Department}}
 }}
 =={{int:license-header}}==
