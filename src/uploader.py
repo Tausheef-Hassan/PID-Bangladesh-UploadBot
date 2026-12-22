@@ -67,7 +67,7 @@ def upload_to_commons(site, FilePage, image, target_filename, img_format, exif_d
         if img_format == 'png':
             img_pil.save(temp_file.name, 'PNG', optimize=True, **save_kwargs)
         elif img_format == 'jpg':
-            img_pil.save(temp_file.name, 'JPEG', quality=95, **save_kwargs)
+            img_pil.save(temp_file.name, 'JPEG', quality=100, **save_kwargs)
         else:
             img_pil.save(temp_file.name, **save_kwargs)
 
