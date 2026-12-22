@@ -144,7 +144,7 @@ class LiveRun(unittest.TestCase):
         from unittest import mock
         calls = []
 
-        def edit(args, settled=None, failed=None):
+        def edit(args, settled=None, failed=None, stop=None):
             calls.append(settled)
         with mock.patch.multiple(P, stage_chart=lambda a: None, stage_edit=edit, stage_match=lambda a: time.sleep(.3),
                                  read_jsonl=lambda n: []):
@@ -161,8 +161,29 @@ class State(unittest.TestCase):
         P.append_jsonl('t.jsonl', [{'a': 2}]); self.assertEqual(P.read_jsonl('t.jsonl'), [{'a': 1}, {'a': 2}])
 
     def test_lock(self):
-        self.assertTrue(P.take_lock()); self.assertFalse(P.take_lock())
-        json.dump({'beat': 0}, open(P.path('url.lock'), 'w')); self.assertTrue(P.take_lock()); os.remove(P.path('url.lock'))
+        import time
+        from unittest import mock
+        with mock.patch.multiple(P, BEAT_EVERY=.1):
+            self.assertTrue(P.take_lock())
+            self.assertFalse(P.take_lock())                      # alive: the lock moves
+            P._stop.set(); time.sleep(.3)                        # killed a moment ago: it does not
+            self.assertLess(time.time() - P.read_lock()['beat'], 5)
+            with mock.patch.object(P.time, 'time', side_effect=lambda t=time.time, c=[0]: (c.__setitem__(0, c[0] + 2), t() + c[0])[1]):
+                self.assertTrue(P.take_lock())
+            P._stop.set(); time.sleep(.3); os.remove(P.path('url.lock'))
+
+    def test_low_memory_restarts_cleanly(self):
+        import argparse
+        from unittest import mock
+        seen = []
+
+        def edit(args, settled=None, failed=None, stop=None):
+            seen.append(stop.wait(5))
+        with mock.patch.multiple(P, stage_chart=lambda a: None, stage_edit=edit, read_jsonl=lambda n: [],
+                                 stage_match=mock.Mock(side_effect=P.Restart)):
+            with self.assertRaises(P.Restart):
+                P.match_and_edit(argparse.Namespace(live=True))
+        self.assertEqual(seen, [True])
 
 
 if __name__ == '__main__':

@@ -56,9 +56,11 @@ SITE = 'https://pressinform.gov.bd'
 API = 'https://commons.wikimedia.org/w/api.php'
 CHART_PREFIX = 'User:PID-Bangladesh-UploadBot/URLMap/'
 SHIFT = timedelta(hours=6)                  # new site's time minus the old one
-STALE_AFTER = 20 * 60
+BEAT_EVERY = 30                             # seconds between lock refreshes
+STUCK_AFTER = 25 * 60                       # no progress for this long counts as hung
+MAX_MB = int(os.environ.get('PID_URLS_MAX_MB', 1800))
 WORKERS = 5                                 # connections to PID, same as the bot
-BATCH = 100                                 # photos held in memory at a time
+BATCH = 50                                  # photos held in memory at a time
 VISUAL_MIN = 0.97                           # correlation needed for a suggestion
 
 session = requests.Session()
@@ -110,22 +112,77 @@ def log(*a):
     print(time.strftime('[%Y-%m-%d %H:%M:%S]', time.gmtime()), *a)
 
 
-def take_lock():
-    try:
-        with open(path('url.lock')) as f:
-            other = json.load(f)
-        if time.time() - other['beat'] < STALE_AFTER:
-            return False
-        log('Lock is stale, resuming the work of', other.get('host'))
-    except (OSError, ValueError, KeyError):
-        pass
-    beat()
-    return True
+_progress = time.time()
+_stop = threading.Event()
 
 
 def beat():
-    with open(path('url.lock'), 'w') as f:
+    """Call whenever work has moved on; keep_alive() writes the lock file."""
+    global _progress
+    _progress = time.time()
+
+
+def write_lock():
+    tmp = path('url.lock.%s' % os.getpid())
+    with open(tmp, 'w') as f:
         json.dump({'beat': time.time(), 'host': socket.gethostname(), 'pid': os.getpid()}, f)
+    os.replace(tmp, path('url.lock'))
+
+
+def keep_alive():
+    """Refresh the lock while work moves on. A killed copy stops at once, a hung
+    one after STUCK_AFTER, and then another copy may take over."""
+    while not _stop.wait(BEAT_EVERY):
+        if time.time() - _progress < STUCK_AFTER:
+            try:
+                write_lock()
+            except OSError as e:                       # NFS hiccup: try again next time
+                log('lock not written:', e)
+
+
+def read_lock():
+    try:
+        with open(path('url.lock')) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def take_lock():
+    """False if another copy is alive, judged by watching whether its lock moves."""
+    first = read_lock()
+    until = time.time() + BEAT_EVERY * 3 + 5
+    while first and time.time() - first.get('beat', 0) < STUCK_AFTER and time.time() < until:
+        time.sleep(min(5, BEAT_EVERY))
+        now = read_lock()
+        if not now:
+            break
+        if now.get('beat') != first.get('beat'):
+            return False
+    if first:
+        log('Resuming the work of', first.get('host'))
+    beat()
+    write_lock()
+    time.sleep(min(3, BEAT_EVERY))                     # two copies starting together: the last writer goes on
+    mine = read_lock() or {}
+    if (mine.get('host'), mine.get('pid')) != (socket.gethostname(), os.getpid()):
+        return False
+    _stop.clear()
+    threading.Thread(target=keep_alive, daemon=True).start()
+    return True
+
+
+def memory_mb():
+    """Memory in use now (Linux), else 0."""
+    try:
+        with open('/proc/self/status') as f:
+            return int(re.search(r'VmRSS:\s+(\d+)', f.read())[1]) // 1024
+    except (OSError, TypeError):
+        return 0
+
+
+class Restart(Exception):
+    """Memory is getting tight: start afresh and resume from the files."""
 
 
 # ── small helpers ─────────────────────────────────────────────────────────────
@@ -500,7 +557,11 @@ def stage_match(args):
             for r in recs:
                 counts[r['status']] += 1
             beat()
-            log(f'match {min(k + BATCH, len(todo))}/{len(todo)}: {dict(counts)}')
+            n = min(k + BATCH, len(todo))
+            if (k // BATCH) % 4 == 3 or n == len(todo):
+                log(f'match {n}/{len(todo)}: {dict(counts)}, {memory_mb()} MB')
+            if memory_mb() > MAX_MB:
+                raise Restart
 
 
 # ── stage: fallback ───────────────────────────────────────────────────────────
@@ -702,9 +763,10 @@ def settled_after(matches):
     return (datetime.fromisoformat(min(dates)) - SHIFT + timedelta(hours=37)).isoformat() if dates else '9999'
 
 
-def stage_edit(args, settled=None, failed=None):
+def stage_edit(args, settled=None, failed=None, stop=None):
     """`settled`: leave files on old URLs published before this for later.
-    `failed`: page ids that already failed in this run; the next run retries them."""
+    `failed`: page ids that already failed in this run; the next run retries them.
+    `stop`: event that ends the editing early."""
     failed = set() if failed is None else failed
     chart = load_chart()
     name = 'url_edits.jsonl' if args.live else 'url_edits_dry.jsonl'
@@ -737,6 +799,8 @@ def stage_edit(args, settled=None, failed=None):
                      for p in q['query']['pages'] if p.get('revisions')}
         recs = []
         for i in ids:
+            if stop and stop.is_set():
+                break
             if i not in pages:
                 recs.append({'pageid': i, 'status': 'page_gone'})
                 continue
@@ -765,20 +829,25 @@ def stage_edit(args, settled=None, failed=None):
         for r in recs:
             counts[r['status']] += 1
         beat()
-        if args.live and (k // 50) % 10 == 9:
-            log(f'edit {k + len(ids)}/{len(todo)}: {dict(counts)}')
+        if args.live and (k // 50) % 4 == 3:
+            log(f'edit {k + len(ids)}/{len(todo)}: {dict(counts)}, {memory_mb()} MB')
+        if stop and stop.is_set():
+            break
+        if memory_mb() > MAX_MB and not stop:
+            raise Restart
     log('edit:', dict(counts))
 
 
 def match_and_edit(args):
     """Live run: save matched files while the matching goes on."""
-    over, failed, trouble = threading.Event(), set(), []
+    over, failed, trouble, hurry = threading.Event(), set(), [], threading.Event()
 
     def editor():
         while not over.is_set():
             try:
                 stage_chart(args)
-                stage_edit(args, settled=settled_after(read_jsonl('url_matches.jsonl')), failed=failed)
+                stage_edit(args, settled=settled_after(read_jsonl('url_matches.jsonl')), failed=failed,
+                           stop=hurry)
             except Exception as e:                     # noqa: BLE001 - matching goes on; reported below
                 log('editing stopped for now:', repr(e)[:300])
                 trouble.append(e)
@@ -790,6 +859,9 @@ def match_and_edit(args):
     t.start()
     try:
         stage_match(args)
+    except BaseException:
+        hurry.set()                                    # finish the page in hand, then stop
+        raise
     finally:
         over.set()
         t.join()
@@ -857,6 +929,7 @@ def main():
     if not take_lock():
         log('Another copy is running. Nothing to do.')
         return
+    again = False
     try:
         for name in (STAGES if args.stage == 'run' else [args.stage]):
             if name == 'match' and args.stage == 'run' and args.live:
@@ -865,8 +938,16 @@ def main():
                 STAGES[name](args)
         if args.stage == 'run' and not args.live:
             open(reported, 'w').close()
+    except Restart:
+        log(f'{memory_mb()} MB in use: restarting to free memory')
+        again = True
     finally:
-        os.remove(path('url.lock'))
+        _stop.set()
+        time.sleep(1)                                  # let a lock refresh in progress finish
+        if os.path.exists(path('url.lock')):
+            os.remove(path('url.lock'))
+    if again:
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
 if __name__ == '__main__':
