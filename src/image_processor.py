@@ -19,6 +19,7 @@ from googleapiclient.discovery import build as gdrive_build
 from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 import config
+from caption_fix.rule import clean_bn
 from src import wayback
 from config import compute_checksum
 
@@ -316,7 +317,9 @@ class ImageProcessor:
         text = text.replace('  ', ' ')
         text = text.replace('  ', ' ')
 
-        return text
+        # Endings the lines above miss: "-PID", ") পিআইডি 9", misread "-পিআইড".
+        # Left in, the translator turns them into a credit line in the English.
+        return clean_bn(text)
 
     def perform_ocr(self, image):
         """Perform OCR using Google Drive API (free, replaces Vision API)"""

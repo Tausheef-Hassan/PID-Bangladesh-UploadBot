@@ -460,6 +460,21 @@ def test_replacements_prefer_tool_data_dir():
             config.TRANSLATION_REPLACEMENTS_PATHS = saved
 
 
+def test_pid_signature_never_reaches_the_translator():
+    """Whatever is left of "-PID" in the caption, the translator turns into a
+    credit line in the English."""
+    from src.image_processor import ImageProcessor
+
+    clean = ImageProcessor.clean_ocr_text
+    said = "ঢাকায় বক্তৃতা করেন (বুধবার, ৯ সেপ্টেম্বর ২০২৬)"
+    for end in ("-পিআইডি", " - পিআইডি", " – পিআইডি", "-PID", " - PID", " পিআইডি", " পিআইডি 9"):
+        assert clean(None, said + end) == said, end
+    for end in ("। পিআইডি", "।-পিআইডি", "।-পিআইড", "।-পিআইি", "। - পিআইভি", "।- PID"):
+        assert clean(None, said + end) == said + "।", end
+    for text in (said + "।", "পিআইডি'র মিডিয়া সেন্টারে সভা হয়।", "OCR Error: PID", ""):
+        assert clean(None, text) == text, text
+
+
 if __name__ == "__main__":
     tests =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

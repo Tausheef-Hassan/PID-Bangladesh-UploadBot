@@ -125,7 +125,7 @@ Translation and filename generation both go through the same four slots. Each sl
 
 **Google Cloud Translate** is not a fallback for failed Gemini calls. It is a cleanup pass that only runs when Gemini's answer still contains Bengali script.
 
-Before translation, OCR text goes through `translation_replacements.tsv`. Each line is a find/replace pair separated by `|||`, and lines starting with `#` are comments. On Toolforge the tool's replacements webservice edits the copy in `$TOOL_DATA_DIR`, and that copy takes precedence over the one next to `main.py`.
+PID's signature at the end of the caption ("-পিআইডি", "-PID" and misread forms) is removed first, with the rule in `caption_fix/rule.py`. Before translation, OCR text goes through `translation_replacements.tsv`. Each line is a find/replace pair separated by `|||`, and lines starting with `#` are comments. On Toolforge the tool's replacements webservice edits the copy in `$TOOL_DATA_DIR`, and that copy takes precedence over the one next to `main.py`.
 
 Generated filenames are checked in three ways:
 - they must be ≤ 240 bytes, or the model is asked again;
