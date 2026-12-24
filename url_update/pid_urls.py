@@ -674,11 +674,14 @@ def parse_volunteer_page(text, pages):
     return good, bad
 
 
-def build_chart(rows, files, matches, fallback, volunteer):
-    """Rows of the chart, one per old URL, best evidence first."""
+def build_chart(rows, files, matches, fallback, volunteer, found=()):
+    """Rows of the chart, one per old URL, best evidence first. `found`: matches
+    from a separate check of the leftovers (url_found.jsonl), which may also
+    cover photos PID has posted again under a new address."""
+    found = {norm(r['old']): r for r in found}
     by_old = defaultdict(list)
     for f in files:
-        if is_old(f['url']):
+        if is_old(f['url']) or norm(f['url']) in found:
             by_old[norm(f['url'])].append(f)
     options = defaultdict(list)
     for m in matches:
@@ -700,6 +703,8 @@ def build_chart(rows, files, matches, fallback, volunteer):
             row.update(new_url=best[1], page_url=best[2], how='exact')
         elif key in side:
             row.update(new_url=side[key]['img'], page_url=side[key]['page'], how='exact_side')
+        elif key in found:
+            row.update(new_url=found[key]['img'], page_url=found[key]['page'], how=found[key]['how'])
         elif key in suggest:
             row['suggestion'] = suggest[key]['page']
         chart.append(row)
@@ -726,7 +731,7 @@ def stage_chart(args):
     for title, page in bad:
         log('volunteer entry ignored, not a PID photo page:', title, page)
     chart = build_chart(rows, read_jsonl('url_commons.jsonl'), read_jsonl('url_matches.jsonl'),
-                        read_jsonl('url_fallback.jsonl'), volunteer)
+                        read_jsonl('url_fallback.jsonl'), volunteer, read_jsonl('url_found.jsonl'))
     with open(path('url_chart.csv'), 'w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f)
         w.writerow(['old_url', 'new_url', 'page_url', 'how', 'suggestion', 'date', 'files'])

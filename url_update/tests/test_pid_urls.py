@@ -145,6 +145,19 @@ class Chart(unittest.TestCase):
         self.assertEqual(self.build(good, [])[0]['how'], 'volunteer')
 
 
+class Found(unittest.TestCase):
+    def test_leftovers_found_separately(self):
+        gone = NEW.replace('.jpg', '-gone.jpg')
+        files = [{'pageid': 1, 'title': 'File:A.jpg', 'url': OLD, 'date': '2020-01-01T10:00:00'},
+                 {'pageid': 2, 'title': 'File:B.jpg', 'url': gone, 'date': None},
+                 {'pageid': 3, 'title': 'File:C.jpg', 'url': NEW, 'date': None}]
+        found = [{'old': u, 'img': NEW, 'page': 'https://p/1', 'how': 'visual'} for u in (OLD, gone)]
+        chart = P.build_chart([], files, [], [], {}, found)
+        self.assertEqual({(r['old_url'], r['new_url'], r['how']) for r in chart}, {(OLD, NEW, 'visual'), (gone, NEW, 'visual')})
+        chart = P.build_chart([], files, [], [], {P.norm(OLD): ('https://o/v.jpg', 'https://p/2')}, found)
+        self.assertIn(('https://o/v.jpg', 'volunteer'), {(r['new_url'], r['how']) for r in chart})      # a person wins
+
+
 class Settled(unittest.TestCase):
     def test_waits_until_every_possible_photo_was_seen(self):
         s = P.settled_after([{'date': '2023-09-10T06:00:00'}, {'date': None}, {'date': '2023-09-08T06:00:00'}])
