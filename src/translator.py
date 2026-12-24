@@ -5,10 +5,15 @@
 import os
 import random
 import re
+import unicodedata
 from time import sleep
 
 import config
 from config import logger
+
+
+# Case endings Bengali glues onto a name: ইউনূসের, ইউনূসকে, ইউনূসও.
+ENDINGS = 'দেরকে|দের|\u09af\u09bcের|য়ের|এর|ের|কে|রা|র|ও|ই|সহ'
 
 
 # ── Pre-translation replacement table ────────────────────────────────────────
@@ -48,10 +53,18 @@ def load_translation_replacements():
 
 
 def apply_translation_replacements(text, replacements):
-    """Apply pre-translation find/replace pairs to Bengali OCR text"""
-    for find_text, replace_text in replacements:
-        text = text.replace(find_text, replace_text)
-    return text
+    """Put the English for every listed name into the Bengali text.
+
+    The longest name wins, whatever the order of the list ("তারেক রহমান" before
+    "রহমান"), and only whole words count: "একা" must not touch "একাডেমি". A case
+    ending may follow the name and stays in the text.
+    """
+    english = {unicodedata.normalize('NFC', f): r for f, r in reversed(replacements) if f}
+    if not english:
+        return text
+    names = '|'.join(re.escape(n) for n in sorted(english, key=len, reverse=True))
+    pattern = re.compile(rf'(?<![\u0980-\u09ff])({names})(?=(?:{ENDINGS})?(?![\u0980-\u09ff]))')
+    return pattern.sub(lambda m: english[m[1]], unicodedata.normalize('NFC', text))
 
 
 # ── Language helpers ──────────────────────────────────────────────────────────
@@ -83,7 +96,7 @@ def translate_text(genai_client, vertex_client, translate_client, text, row_inde
       4. Vertex AI  — fallback model  (Paid)
       5. Google Translate             (Paid, last resort if Gemini output still has Bengali)
     """
-    if not text.strip():
+    if not re.search(r'\w', text):         # an unreadable caption can be a lone BOM or a full stop
         return "", "EmptyText"
 
     prompt = config.TRANSLATION_PROMPT.format(text=text.replace('"', "'"))

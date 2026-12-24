@@ -125,7 +125,9 @@ Translation and filename generation both go through the same four slots. Each sl
 
 **Google Cloud Translate** is not a fallback for failed Gemini calls. It is a cleanup pass that only runs when Gemini's answer still contains Bengali script.
 
-PID's signature at the end of the caption ("-পিআইডি", "-PID" and misread forms) is removed first, with the rule in `caption_fix/rule.py`. Before translation, OCR text goes through `translation_replacements.tsv`. Each line is a find/replace pair separated by `|||`, and lines starting with `#` are comments. On Toolforge the tool's replacements webservice edits the copy in `$TOOL_DATA_DIR`, and that copy takes precedence over the one next to `main.py`.
+PID's signature at the end of the caption ("-পিআইডি", "-PID" and misread forms) is removed first, with the rule in `caption_fix/rule.py`. Before translation, OCR text goes through `translation_replacements.tsv`. Each line is a find/replace pair separated by `|||`, and lines starting with `#` are comments. On Toolforge the tool's replacements webservice edits the copy in `$TOOL_DATA_DIR`, and that copy takes precedence over the one next to `main.py`. The longest name wins and only whole words count.
+
+People who are not in that list are then looked up on Wikidata (`src/name_resolver.py`): if a 2–5 word phrase is the Bangla label or alias of a person, and the English label sounds like it, the English label goes into the text. This reads the Toolforge copy of Wikidata; if that is down, translation goes on without it.
 
 Generated filenames are checked in three ways:
 - they must be ≤ 240 bytes, or the model is asked again;

@@ -475,6 +475,70 @@ def test_pid_signature_never_reaches_the_translator():
         assert clean(None, text) == text, text
 
 
+def test_listed_names_match_whole_words_and_the_longest_first():
+    from src.translator import apply_translation_replacements as put
+
+    names = [("রহমান", "Rahman"), ("একা", "Eka"), ("তারেক রহমান", "Tarique Rahman"), ("যমুনা", "Jamuna")]
+    assert put("প্রধানমন্ত্রী তারেক রহমান আজ", names) == "প্রধানমন্ত্রী Tarique Rahman আজ"
+    assert put("তারেক রহমানের সাথে", names) == "Tarique Rahmanের সাথে"
+    assert put("তারেক রহমানকে, যমুনায়", names) == "Tarique Rahmanকে, যমুনায়"
+    assert put("বাংলা একাডেমিতে", names) == "বাংলা একাডেমিতে"
+    assert put("কথা", []) == "কথা"
+
+
+def _resolve(rows, text):
+    """resolve_names with a stand-in for the Wikidata copy; also returns what was asked."""
+    from src import name_resolver
+    asked, real, had = [], name_resolver._lookup, os.environ.get("TOOL_REPLICA_USER")
+    name_resolver._lookup = lambda keys: asked.extend(keys) or rows
+    os.environ["TOOL_REPLICA_USER"] = "test"
+    try:
+        return (*name_resolver.resolve_names(text), asked)
+    finally:
+        name_resolver._lookup = real
+        os.environ.pop("TOOL_REPLICA_USER")
+        if had is not None:
+            os.environ["TOOL_REPLICA_USER"] = had
+
+
+def test_wikidata_names_keep_the_case_ending_and_the_longest_wins():
+    rows = [("আব্দুল হামিদ", "Q2", "Abdul Hamid", 5), ("মোহাম্মদ আব্দুল হামিদ", "Q3", "Mohammad Abdul Hamid", 1)]
+    out, found, asked = _resolve(rows, "রাষ্ট্রপতি মোহাম্মদ আব্দুল হামিদের সাথে, হাসিনা")
+    assert out == "রাষ্ট্রপতি Mohammad Abdul Hamidের সাথে, হাসিনা", out
+    assert found == [("মোহাম্মদ আব্দুল হামিদ", "Mohammad Abdul Hamid", "Q3")]
+    assert all(" " in k for k in asked) and "সাথে হাসিনা" not in asked, asked
+
+
+def test_wikidata_phrases_that_are_not_the_name_are_refused():
+    rows = [("জাতির জনক", "Q1001", "Mahatma Gandhi", 300), ("বাংলাদেশে নিযুক্ত", "Q1", "Hiroyasu Izumi", 9),
+            ("মোজাম্মেল হক", "Q4", "Mozammel Haque (NAP politician)", 2)]
+    out, _, _ = _resolve(rows, "বাংলাদেশে নিযুক্ত রাষ্ট্রদূত, জাতির জনক, মোজাম্মেল হক")
+    assert out == "বাংলাদেশে নিযুক্ত রাষ্ট্রদূত, জাতির জনক, Mozammel Haque", out
+
+
+def test_wikidata_being_down_changes_nothing():
+    from src import name_resolver
+    real, had = name_resolver._lookup, os.environ.get("TOOL_REPLICA_USER")
+    def down(keys):
+        raise RuntimeError("replica down")
+    name_resolver._lookup = down
+    os.environ["TOOL_REPLICA_USER"] = "test"
+    try:
+        assert name_resolver.resolve_names("মুহাম্মদ ইউনূস ঢাকায়") == ("মুহাম্মদ ইউনূস ঢাকায়", [])
+    finally:
+        name_resolver._lookup = real
+        os.environ.pop("TOOL_REPLICA_USER")
+        if had is not None:
+            os.environ["TOOL_REPLICA_USER"] = had
+
+
+def test_an_unreadable_caption_is_not_translated():
+    """The model answered these with "Please provide the Bengali text"."""
+    from src import translator
+    for text in ("", " ", "\ufeff", "\ufeff ।", " - "):
+        assert translator.translate_text(None, None, None, text, 1) == ("", "EmptyText"), repr(text)
+
+
 if __name__ == "__main__":
     tests =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
